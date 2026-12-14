@@ -1,0 +1,10 @@
+# Local runtime data, conversations, and API keys
+data/
+
+# Build outputs
+*.exe
+*.exe~
+*.app/
+*.zip
+llama-agent
+llama-agent-darwin-*
