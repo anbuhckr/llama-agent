@@ -19,6 +19,7 @@ rm -rf "${APP_BUNDLE}" "${ZIP_OUT}"
 mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
 
 GOOS=darwin GOARCH=arm64 CGO_ENABLED=1 \
+    CGO_LDFLAGS="-framework UniformTypeIdentifiers" \
     go build -tags "desktop,production" -ldflags="-s -w" \
     -o "${APP_BUNDLE}/Contents/MacOS/${BIN_NAME}" .
 popd >/dev/null
