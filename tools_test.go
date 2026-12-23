@@ -961,3 +961,40 @@ func TestStripRedundantWorkspaceCd(t *testing.T) {
 		t.Fatalf("expected subdirectory cd to be preserved, got %q", got)
 	}
 }
+
+func TestDeleteLastConversationRemovesEmptyWorkspace(t *testing.T) {
+	tmpDataDir, err := os.MkdirTemp("", "llama-agent-ws-clean-test")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDataDir)
+
+	ws := NewWorkspaceStorage(tmpDataDir)
+	cwd := filepath.Join(tmpDataDir, "proj_alpha")
+	if err := ws.SaveConversation(map[string]any{"id": "c1", "cwd": cwd}, nil); err != nil {
+		t.Fatalf("save c1: %v", err)
+	}
+	if err := ws.SaveConversation(map[string]any{"id": "c2", "cwd": cwd}, nil); err != nil {
+		t.Fatalf("save c2: %v", err)
+	}
+	if err := ws.SaveExperience("proj_alpha", ExperienceEntry{Cue: "test", Lesson: "lesson"}); err != nil {
+		t.Fatalf("save exp: %v", err)
+	}
+
+	wsDir := filepath.Join(tmpDataDir, "workspaces", "proj_alpha")
+	// Deleting 1 of 2 conversations keeps workspace folder & experience.json.
+	if err := ws.DeleteConversation("c1"); err != nil {
+		t.Fatalf("delete c1: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(wsDir, "experience.json")); err != nil {
+		t.Fatalf("expected experience.json to survive while c2 exists: %v", err)
+	}
+
+	// Deleting the last conversation removes the entire workspace folder.
+	if err := ws.DeleteConversation("c2"); err != nil {
+		t.Fatalf("delete c2: %v", err)
+	}
+	if _, err := os.Stat(wsDir); !os.IsNotExist(err) {
+		t.Fatalf("expected empty workspace folder to be deleted, stat err=%v", err)
+	}
+}

@@ -229,6 +229,28 @@ func (ws *WorkspaceStorage) saveConversationLocked(conv map[string]any, messages
 	return writeFileAtomic(filePath, data, 0644)
 }
 
+func (ws *WorkspaceStorage) removeWorkspaceDirIfEmptyLocked(wDir string) {
+	workspacesDir := filepath.Clean(filepath.Join(ws.dataDir, "workspaces"))
+	cleanDir := filepath.Clean(wDir)
+	if cleanDir == workspacesDir || !strings.HasPrefix(strings.ToLower(cleanDir), strings.ToLower(workspacesDir+string(filepath.Separator))) {
+		return
+	}
+	convDir := filepath.Join(cleanDir, "conversations")
+	entries, err := os.ReadDir(convDir)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return
+		}
+	} else {
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
+				return
+			}
+		}
+	}
+	_ = os.RemoveAll(cleanDir)
+}
+
 func (ws *WorkspaceStorage) deleteConversationIfExistsLocked(convID string, exceptDir string) {
 	safeID, err := sanitizeConversationID(convID)
 	if err != nil {
@@ -250,7 +272,9 @@ func (ws *WorkspaceStorage) deleteConversationIfExistsLocked(convID string, exce
 		}
 		candidate := filepath.Join(wDir, "conversations", safeID+".json")
 		if _, err := os.Stat(candidate); err == nil {
-			_ = os.Remove(candidate)
+			if remErr := os.Remove(candidate); remErr == nil {
+				ws.removeWorkspaceDirIfEmptyLocked(wDir)
+			}
 		}
 	}
 }
@@ -954,6 +978,7 @@ func (ws *WorkspaceStorage) SyncAll(r io.Reader) error {
 					}
 				}
 			}
+			ws.removeWorkspaceDirIfEmptyLocked(filepath.Join(workspacesDir, wsEntry.Name()))
 		}
 	}
 
