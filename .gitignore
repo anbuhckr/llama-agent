@@ -1,10 +1,15 @@
 # Local runtime data, conversations, and API keys
 data/
 
+# Python caches
+.pytest_cache/
+__pycache__/
+
 # Build outputs
 *.exe
 *.exe~
 *.app/
 *.zip
+*.tar.gz
 llama-agent
 llama-agent-darwin-*

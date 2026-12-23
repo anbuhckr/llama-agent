@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 )
@@ -11,11 +12,14 @@ import (
 // events so Pathlayer can observe the full streamed output and append a guard
 // chunk before closing the stream.
 type sseGuardWriter struct {
-	w          http.ResponseWriter
-	flusher    http.Flusher
-	lineBuf    string
-	outputText strings.Builder
-	doneEvents [][]byte
+	w           http.ResponseWriter
+	flusher     http.Flusher
+	lineBuf     string
+	outputText  strings.Builder
+	doneEvents  [][]byte
+	exitCode    int
+	hasExitCode bool
+	errorText   string
 }
 
 func newSSEGuardWriter(w http.ResponseWriter) *sseGuardWriter {
@@ -50,14 +54,23 @@ func (s *sseGuardWriter) Write(b []byte) (int, error) {
 		if strings.HasPrefix(trimmed, "data:") {
 			payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
 			var ev struct {
-				Chunk *string `json:"chunk"`
-				Done  bool    `json:"done"`
+				Chunk    *string `json:"chunk"`
+				Done     bool    `json:"done"`
+				ExitCode *int    `json:"exit_code"`
+				Error    *string `json:"error"`
 			}
 			if json.Unmarshal([]byte(payload), &ev) == nil {
 				if ev.Chunk != nil {
 					s.outputText.WriteString(*ev.Chunk)
 				}
 				if ev.Done {
+					if ev.ExitCode != nil {
+						s.exitCode = *ev.ExitCode
+						s.hasExitCode = true
+					}
+					if ev.Error != nil && strings.TrimSpace(*ev.Error) != "" {
+						s.errorText = strings.TrimSpace(*ev.Error)
+					}
 					s.doneEvents = append(s.doneEvents, []byte(line))
 					continue
 				}
@@ -68,6 +81,16 @@ func (s *sseGuardWriter) Write(b []byte) (int, error) {
 		}
 	}
 	return len(b), nil
+}
+
+func (s *sseGuardWriter) ErrorText() string {
+	if s.errorText != "" {
+		return s.errorText
+	}
+	if s.hasExitCode && s.exitCode != 0 {
+		return fmt.Sprintf("[exit code: %d]", s.exitCode)
+	}
+	return ""
 }
 
 func (s *sseGuardWriter) Finalize(directive string) {
@@ -112,6 +135,9 @@ func extractGuardText(respBody []byte) string {
 	if err := json.Unmarshal(respBody, &parsed); err != nil {
 		return string(respBody)
 	}
+	if pt, ok := parsed["plain_text_response"].(string); ok {
+		return pt
+	}
 	if pt, ok := parsed["plain_text"].(string); ok {
 		return pt
 	}
@@ -129,7 +155,9 @@ func injectGuardDirectiveIntoJSON(respBody []byte, directive string) []byte {
 	if err := json.Unmarshal(respBody, &parsed); err != nil {
 		return append(respBody, []byte(directive)...)
 	}
-	if pt, ok := parsed["plain_text"].(string); ok {
+	if pt, ok := parsed["plain_text_response"].(string); ok {
+		parsed["plain_text_response"] = pt + directive
+	} else if pt, ok := parsed["plain_text"].(string); ok {
 		parsed["plain_text"] = pt + directive
 	} else if errVal, ok := parsed["error"].(string); ok {
 		parsed["error"] = errVal + directive

@@ -33,6 +33,39 @@ import (
 //go:embed all:dist
 var embeddedDist embed.FS
 
+func isAllowedLocalOrigin(origin string) bool {
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	if scheme == "wails" && host == "wails.localhost" {
+		return true
+	}
+	if scheme == "http" || scheme == "https" {
+		if host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "wails.localhost" {
+			return true
+		}
+	}
+	return false
+}
+
+func marshalJSString(s string) string {
+	b, err := json.Marshal(s)
+	if err != nil {
+		return `""`
+	}
+	out := string(b)
+	out = strings.ReplaceAll(out, "<", `\u003c`)
+	out = strings.ReplaceAll(out, ">", `\u003e`)
+	out = strings.ReplaceAll(out, "&", `\u0026`)
+	return out
+}
+
 type ModelEventHub struct {
 	mu      sync.Mutex
 	clients map[chan []byte]bool
@@ -145,8 +178,8 @@ func fetchServerContextLimit(targetURL string) int {
 
 func main() {
 	port := flag.Int("port", 8090, "Web server port for llama-ui (e.g. 8090)")
-	llamaPort := flag.Int("llama-port", 8189, "llama-server backend port (default: 8189)")
-	llamaURLStr := flag.String("llama", "", "llama-server base URL (e.g. http://127.0.0.1:8189 or https://api.openai.com/v1)")
+	llamaPort := flag.Int("llama-port", 8080, "llama-server backend port (default: 8080)")
+	llamaURLStr := flag.String("llama", "", "llama-server base URL (e.g. http://127.0.0.1:8080 or https://api.openai.com/v1)")
 	apiKeyFlag := flag.String("api-key", "", "API key for upstream cloud provider (e.g. OpenAI / OpenRouter / DeepSeek)")
 	dataDir := flag.String("data", "data", "Directory to store synced database JSON")
 	contextLimitFlag := flag.Int("context", 0, "Agentic context limit in tokens (0 = auto-detect from llama-server /props)")
@@ -246,6 +279,150 @@ func main() {
 		return ""
 	}
 
+	// getContextLimitSetting reads the UI "Context limit" setting from workspace
+	// storage (settings.json -> config.contextLimit). Returns 0 when unset, empty
+	// or invalid, meaning "no explicit user choice" so resolution falls through to
+	// auto-detect and the default. The UI syncs its whole settings config to
+	// /api/storage/settings, so this value reflects the latest saved choice.
+	getContextLimitSetting := func() int {
+		st, err := wsStorage.GetSettings()
+		if err != nil {
+			return 0
+		}
+		stMap, ok := st.(map[string]any)
+		if !ok {
+			return 0
+		}
+		cfg, ok := stMap["config"].(map[string]any)
+		if !ok {
+			return 0
+		}
+		switch v := cfg["contextLimit"].(type) {
+		case float64:
+			if v > 0 {
+				return int(v)
+			}
+		case string:
+			var n int
+			if _, err := fmt.Sscanf(strings.TrimSpace(v), "%d", &n); err == nil && n > 0 {
+				return n
+			}
+		}
+		return 0
+	}
+
+	loadPathlayerGuardConfig := func() {
+		st, err := wsStorage.GetSettings()
+		if err != nil {
+			return
+		}
+		stMap, ok := st.(map[string]any)
+		if !ok {
+			return
+		}
+		cfg, ok := stMap["config"].(map[string]any)
+		if !ok {
+			return
+		}
+
+		var gc GuardConfig
+		if raw, ok := cfg["pathlayerGuard"]; ok {
+			data, mErr := json.Marshal(raw)
+			if mErr == nil {
+				_ = json.Unmarshal(data, &gc)
+			}
+		}
+
+		boolFrom := func(key string) *bool {
+			v, ok := cfg[key]
+			if !ok {
+				return nil
+			}
+			switch b := v.(type) {
+			case bool:
+				return &b
+			case string:
+				t := strings.TrimSpace(strings.ToLower(b))
+				if t == "" {
+					return nil
+				}
+				parsed := t == "true" || t == "1" || t == "on"
+				return &parsed
+			}
+			return nil
+		}
+		floatFrom := func(key string) *float64 {
+			v, ok := cfg[key]
+			if !ok {
+				return nil
+			}
+			switch f := v.(type) {
+			case float64:
+				return &f
+			case string:
+				var parsed float64
+				if _, err := fmt.Sscanf(strings.TrimSpace(f), "%g", &parsed); err == nil {
+					return &parsed
+				}
+			}
+			return nil
+		}
+		intFrom := func(key string) *int {
+			v, ok := cfg[key]
+			if !ok {
+				return nil
+			}
+			switch f := v.(type) {
+			case float64:
+				n := int(f)
+				return &n
+			case string:
+				var n int
+				if _, err := fmt.Sscanf(strings.TrimSpace(f), "%d", &n); err == nil {
+					return &n
+				}
+			}
+			return nil
+		}
+
+		if gc.Enabled == nil {
+			gc.Enabled = boolFrom("guardEnabled")
+		}
+		if gc.StopThreshold == nil {
+			gc.StopThreshold = floatFrom("guardStopThreshold")
+		}
+		if gc.WarnThreshold == nil {
+			gc.WarnThreshold = floatFrom("guardWarnThreshold")
+		}
+		if gc.SummarizeThreshold == nil {
+			gc.SummarizeThreshold = floatFrom("guardSummarizeThreshold")
+		}
+		if gc.FallbackThreshold == nil {
+			gc.FallbackThreshold = floatFrom("guardFallbackThreshold")
+		}
+		if gc.LoopRepeatK == nil {
+			gc.LoopRepeatK = intFrom("guardLoopRepeatK")
+		}
+		if gc.LoopWindow == nil {
+			gc.LoopWindow = intFrom("guardLoopWindow")
+		}
+		if gc.LoopMinCoverage == nil {
+			gc.LoopMinCoverage = floatFrom("guardLoopMinCoverage")
+		}
+		if gc.RetryThreshold == nil {
+			gc.RetryThreshold = intFrom("guardRetryThreshold")
+		}
+		if gc.RetryWindow == nil {
+			gc.RetryWindow = intFrom("guardRetryWindow")
+		}
+		if gc.NoProgressPatience == nil {
+			gc.NoProgressPatience = intFrom("guardNoProgressPatience")
+		}
+
+		globalPathlayerGuard.ApplyConfig(gc)
+	}
+	loadPathlayerGuardConfig()
+
 	proxy := &httputil.ReverseProxy{
 		Director: func(req *http.Request) {
 			_, curURL, _ := getEffectiveTargetURL()
@@ -314,6 +491,7 @@ func main() {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		loadPathlayerGuardConfig()
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"ok":true}`))
 	})
@@ -392,6 +570,7 @@ func main() {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
+			loadPathlayerGuardConfig()
 			w.Header().Set("Content-Type", "application/json")
 			w.Write([]byte(`{"ok":true}`))
 
@@ -545,15 +724,28 @@ func main() {
 		}
 	})
 
-	// Helper to determine effective context limit
+	// getEffectiveContext resolves the agentic context limit (tokens) with one,
+	// documented precedence — the single source of truth for every server-side
+	// consumer (page config injection, synthetic /props, /api/config), so they
+	// always agree:
+	//
+	//  1. CLI -context flag — explicit launch-time override (0 = unset)
+	//  2. UI "Context limit" setting (workspace storage) — explicit user choice
+	//     (0 / empty / invalid = unset)
+	//  3. Auto-detect: probe upstream llama-server /props (works for local/LAN
+	//     servers; cloud providers expose no /props and yield 0)
+	//  4. Default 65536 — conservative fallback safe for any provider
 	getEffectiveContext := func() int {
 		ctxVal := *contextLimitFlag
+		if ctxVal <= 0 {
+			ctxVal = getContextLimitSetting()
+		}
 		if ctxVal <= 0 {
 			curTarget, _, _ := getEffectiveTargetURL()
 			ctxVal = fetchServerContextLimit(curTarget)
 		}
 		if ctxVal <= 0 {
-			ctxVal = 131072
+			ctxVal = 65536
 		}
 		return ctxVal
 	}
@@ -921,44 +1113,99 @@ func main() {
 							}
 						}
 
-						cwd := r.Header.Get("x-tool-cwd")
-						wsName := wsStorage.ResolveWorkspaceNameForCwd(cwd)
-						exps, _ := wsStorage.GetExperiences(wsName)
-						harnessText := FormatExperiencesForPrompt(exps)
-
-						const defaultCodingSystemPrompt = "You are an expert autonomous software engineer operating in a local git repository.\n\nFollow this execution lifecycle:\n1. EXPLORE: Inspect the codebase using grep_search, file_glob_search, and read_file to identify the root cause of the issue.\n2. PLAN: For multi-step tasks, call todo_write before editing to record one concrete todo per step; keep at most one todo 'in_progress' at a time and mark each 'completed' as soon as it is done.\n3. EDIT: Make minimal, targeted changes to the source files using edit_file. Only modify the files required to resolve the issue.\n4. VERIFY: Run the repository's existing test suite or build command using exec_shell_command to confirm your fix passes and introduces no regressions.\n5. CONCLUDE: As soon as all todos are completed and verification passes, STOP calling tools immediately and output your final summary to conclude the task. Do NOT create custom scratch test suites, temporary files, or continue modifying files once existing tests pass."
-						const todoReminder = "\n\nTask planning: For multi-step tasks, call todo_write before editing to record one concrete todo per step; keep at most one todo 'in_progress' at a time and mark each 'completed' as soon as it is done."
-
-						hasSystem := false
-						for i, m := range msgs {
+						// Skip injecting coding/harness policies into auxiliary requests (compaction, title generation)
+						isAuxiliaryReq := false
+						for _, m := range msgs {
 							if msgMap, isMap := m.(map[string]interface{}); isMap {
-								if role, hasRole := msgMap["role"].(string); hasRole && role == "system" {
-									hasSystem = true
-									if existingContent, isStr := msgMap["content"].(string); isStr {
-										updated := existingContent
-										if !strings.Contains(updated, "todo_write") {
-											updated += todoReminder
-										}
-										if harnessText != "" && !strings.Contains(updated, "[Active Workspace Harness") {
-											updated += harnessText
-										}
-										if updated != existingContent {
-											msgMap["content"] = updated
-											msgs[i] = msgMap
-											needsReMarshal = true
-										}
-									}
+								role, _ := msgMap["role"].(string)
+								if role != "system" && role != "user" {
+									continue
+								}
+								s, _ := msgMap["content"].(string)
+								if strings.Contains(s, "context summarization assistant") ||
+									strings.Contains(s, "Summarize this conversation so it can seamlessly continue") ||
+									strings.Contains(s, "You are compressing conversation history") ||
+									strings.Contains(s, "Harness^2 structured state") ||
+									strings.Contains(s, "generate a short, concise title") {
+									isAuxiliaryReq = true
 									break
 								}
 							}
 						}
-						if !hasSystem {
-							sysMsg := map[string]interface{}{
-								"role":    "system",
-								"content": defaultCodingSystemPrompt + harnessText,
+
+						if !isAuxiliaryReq {
+							// Use the first user message so the injected system prompt stays
+							// byte-for-byte identical across follow-up turns (preserving KV cache).
+							firstUserQuery := ""
+							for i := 0; i < len(msgs); i++ {
+								if msgMap, isMap := msgs[i].(map[string]interface{}); isMap {
+									if role, _ := msgMap["role"].(string); role == "user" {
+										if s, ok := msgMap["content"].(string); ok {
+											firstUserQuery = s
+										} else if parts, ok := msgMap["content"].([]interface{}); ok {
+											var qb strings.Builder
+											for _, p := range parts {
+												if pm, ok := p.(map[string]interface{}); ok {
+													if txt, ok := pm["text"].(string); ok {
+														qb.WriteString(txt)
+														qb.WriteByte(' ')
+													}
+												}
+											}
+											firstUserQuery = qb.String()
+										}
+										break
+									}
+								}
 							}
-							rawReq["messages"] = append([]interface{}{sysMsg}, msgs...)
-							needsReMarshal = true
+
+							cwd := r.Header.Get("x-tool-cwd")
+							wsName := wsStorage.ResolveWorkspaceNameForCwd(cwd)
+							exps, _ := wsStorage.GetExperiences(wsName)
+							harnessText := FormatExperiencesForPromptWithQuery(exps, firstUserQuery)
+
+							const defaultCodingSystemPrompt = "You are a coding agent operating in a local workspace. Your goal is to complete the user's task accurately, directly, and with minimal wasted steps.\n\nExecution discipline:\n- Keep internal reasoning brief and focused on the immediate next action.\n- Batch independent read/search/edit tool calls in the same turn or combine shell commands instead of one-by-one probes.\n- Make minimal, targeted edits to only the files required, verify once with the existing build or test command, and conclude immediately."
+							const progressUpdatesPolicy = "\n\n## Progress updates\nBefore your first tool call, state in one sentence what you are about to do. While working, give short updates at key moments: when you find something, change direction, or hit a blocker. Brief is good; silent is not. One sentence per update is almost always enough. Use the user's language.\nShare useful findings, decisions, and next steps, not your internal deliberation. Group related operations into one update rather than narrating each tool call. Do not invent progress or repeat an update when nothing has changed.\nBefore a lengthy operation, briefly say what you are doing and why. If work remains, include your update with the next tool call in the same response: a reply without a tool call ends your turn. Finish with the result, not a promise to keep working."
+							const taskExecutionPolicy = "\n\n## Task execution\nDo not comment on task size, complexity, or effort. For multi-step tasks, immediately write a short checklist to `.agent_todo.md` in the workspace root using `write_file`, then execute one step at a time and update it with `edit_file` as each step finishes. For simple 1-2 step tasks, skip the file and act directly. Remove `.agent_todo.md` once all steps are done and verified."
+							const noCommentsPolicy = "\n\n[Strict No-Comments Code Policy]\nRULE 1: Output ONLY executable source code.\nRULE 2: Strip all human-readable annotations. Zero inline comments, zero block comments, zero docstrings, zero JSDoc/Javadoc, zero TODOs, and zero explanatory text.\nRULE 3: Express intent strictly through descriptive symbol names, clear control flow, and type signatures."
+
+							hasSystem := false
+							for i, m := range msgs {
+								if msgMap, isMap := m.(map[string]interface{}); isMap {
+									if role, hasRole := msgMap["role"].(string); hasRole && role == "system" {
+										hasSystem = true
+										if existingContent, isStr := msgMap["content"].(string); isStr {
+											updated := existingContent
+											if !strings.Contains(updated, "## Progress updates") {
+												updated += progressUpdatesPolicy
+											}
+											if !strings.Contains(updated, "## Task execution") {
+												updated += taskExecutionPolicy
+											}
+											if !strings.Contains(updated, "[Strict No-Comments Code Policy]") {
+												updated += noCommentsPolicy
+											}
+											if harnessText != "" && !strings.Contains(updated, "[Active Workspace Harness") {
+												updated += harnessText
+											}
+											if updated != existingContent {
+												msgMap["content"] = updated
+												msgs[i] = msgMap
+												needsReMarshal = true
+											}
+										}
+										break
+									}
+								}
+							}
+							if !hasSystem {
+								sysMsg := map[string]interface{}{
+									"role":    "system",
+									"content": defaultCodingSystemPrompt + progressUpdatesPolicy + taskExecutionPolicy + noCommentsPolicy + harnessText,
+								}
+								rawReq["messages"] = append([]interface{}{sysMsg}, msgs...)
+								needsReMarshal = true
+							}
 						}
 
 						// Route legacy or unknown conversation models to active cloud model (e.g. glm-5.2)
@@ -1020,29 +1267,34 @@ func main() {
 					}
 				}
 
-				var req struct {
-					NPredict *int `json:"n_predict"`
-					Messages []struct {
-						Role    string          `json:"role"`
-						Content json.RawMessage `json:"content"`
-					} `json:"messages"`
-				}
-				if jsonErr := json.Unmarshal(bodyBytes, &req); jsonErr == nil {
-					isPreEncode := req.NPredict != nil && *req.NPredict == 0
-					n := len(req.Messages)
-					// Only log on the initial user prompt submission (last message is from user),
-					// skipping intermediate tool loops (role: "tool"), pre-encode, title generation, and compaction.
-					if !isPreEncode && n > 0 && req.Messages[n-1].Role == "user" {
-						contentStr := string(req.Messages[n-1].Content)
-						isTitleGen := strings.Contains(contentStr, "generate a short, concise title")
-						isCompaction := strings.Contains(contentStr, "Summarize this conversation so it can seamlessly continue") ||
-							strings.Contains(contentStr, "You are compressing conversation history") ||
-							strings.Contains(contentStr, "Harness^2 structured state")
-						if !isTitleGen && !isCompaction {
-							globalPathlayerGuard.ResetSession("default")
-							log.Printf("\n[llama-server] >>> Prompt Payload (%d bytes, augmented with Harness^2 experiences):\n%s\n", len(bodyBytes), string(bodyBytes))
-						} else if isCompaction {
-							log.Printf("\n[llama-server] >>> Compacting conversation using Harness^2 structured state (%d bytes)...\n", len(bodyBytes))
+				if len(bodyBytes) <= 16*1024*1024 {
+					var req struct {
+						NPredict *int `json:"n_predict"`
+						Messages []struct {
+							Role    string          `json:"role"`
+							Content json.RawMessage `json:"content"`
+						} `json:"messages"`
+					}
+					if jsonErr := json.Unmarshal(bodyBytes, &req); jsonErr == nil {
+						isPreEncode := req.NPredict != nil && *req.NPredict == 0
+						n := len(req.Messages)
+						// Only log on the initial user prompt submission (last message is from user),
+						// skipping intermediate tool loops (role: "tool"), pre-encode, title generation, and compaction.
+						if !isPreEncode && n > 0 && req.Messages[n-1].Role == "user" {
+							contentStr := string(req.Messages[n-1].Content)
+							if len(contentStr) > 2000 {
+								contentStr = contentStr[:2000] + "..."
+							}
+							isTitleGen := strings.Contains(contentStr, "generate a short, concise title")
+							isCompaction := strings.Contains(contentStr, "Summarize this conversation so it can seamlessly continue") ||
+								strings.Contains(contentStr, "You are compressing conversation history") ||
+								strings.Contains(contentStr, "Harness^2 structured state")
+							if !isTitleGen && !isCompaction {
+								globalPathlayerGuard.ResetAllSessions()
+								log.Printf("\n[llama-server] >>> User prompt (%d bytes payload):\n%s\n", len(bodyBytes), contentStr)
+							} else if isCompaction {
+								log.Printf("\n[llama-server] >>> Compacting conversation using Harness^2 structured state (%d bytes)...\n", len(bodyBytes))
+							}
 						}
 					}
 				}
@@ -1106,11 +1358,14 @@ func main() {
 				return
 			}
 
-			if isStream {
+			if isStream && req.Tool == "exec_shell_command" {
 				sseW := newSSEGuardWriter(w)
 				ExecuteTool(sseW, r, req.Tool, req.Params, true)
 				fullOut := sseW.outputText.String()
-				errText := extractToolErrorFromOutput(req.Tool, fullOut)
+				errText := sseW.ErrorText()
+				if errText == "" {
+					errText = extractToolErrorFromOutput(req.Tool, fullOut)
+				}
 				decision := globalPathlayerGuard.ObserveAndDecide(sessionKey, req.Tool, req.Params, errText, fullOut)
 				sseW.Finalize(formatGuardDirective(decision))
 				return
@@ -1120,7 +1375,7 @@ func main() {
 			ExecuteTool(capW, r, req.Tool, req.Params, false)
 			respBody := capW.body.Bytes()
 			rawText := extractGuardText(respBody)
-			errText := extractToolErrorFromOutput(req.Tool, string(respBody))
+			errText := extractToolErrorFromResponse(req.Tool, respBody, rawText)
 			decision := globalPathlayerGuard.ObserveAndDecide(sessionKey, req.Tool, req.Params, errText, rawText)
 			if decision.Action != ActionNone {
 				w.Header().Set("X-Pathlayer-Action", decision.Action.String())
@@ -1161,6 +1416,9 @@ func main() {
 			if err == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				defer resp.Body.Close()
 				for k, v := range resp.Header {
+					if strings.HasPrefix(strings.ToLower(k), "access-control-allow-") {
+						continue
+					}
 					w.Header()[k] = v
 				}
 				w.WriteHeader(resp.StatusCode)
@@ -1220,6 +1478,9 @@ func main() {
 			if err == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				defer resp.Body.Close()
 				for k, v := range resp.Header {
+					if strings.HasPrefix(strings.ToLower(k), "access-control-allow-") {
+						continue
+					}
 					w.Header()[k] = v
 				}
 				w.WriteHeader(resp.StatusCode)
@@ -1296,6 +1557,9 @@ func main() {
 		defer resp.Body.Close()
 
 		for k, values := range resp.Header {
+			if strings.HasPrefix(strings.ToLower(k), "access-control-allow-") {
+				continue
+			}
 			for _, v := range values {
 				w.Header().Add(k, v)
 			}
@@ -1341,21 +1605,22 @@ func main() {
 	mux.HandleFunc("/models/unload", unloadModelHandler)
 	mux.HandleFunc("/models/sse", sseHandler)
 	mux.HandleFunc("/cors-proxy", corsProxyHandler)
+	mux.HandleFunc("/api/mcp/stdio", handleMCPStdio)
 
-	// API config endpoint exposing dynamic context settings
 	mux.HandleFunc("/api/config", func(w http.ResponseWriter, r *http.Request) {
 		ctxVal := getEffectiveContext()
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"contextLimit":    ctxVal,
 			"compactionRatio": 0.8,
+			"guardEnabled":    globalPathlayerGuard.Enabled(),
 		})
 	})
 
 	// Log bridge endpoint to output client compaction & events directly to terminal shell
 	mux.HandleFunc("/api/log", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
-			body, _ := io.ReadAll(r.Body)
+			body, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 1*1024*1024))
 			log.Printf("\n%s\n", string(body))
 			w.WriteHeader(http.StatusOK)
 			return
@@ -1365,10 +1630,17 @@ func main() {
 
 	// Start local HTTP/SSE server for unbuffered streaming (Chat/Models/Tools)
 	corsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
+		origin := r.Header.Get("Origin")
+		if origin != "" {
+			if !isAllowedLocalOrigin(origin) {
+				http.Error(w, "Origin not allowed", http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "*")
-		w.Header().Set("Access-Control-Allow-Private-Network", "true")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -1395,19 +1667,12 @@ func main() {
 			http.Error(w, "index.html not found in embedded assets", http.StatusNotFound)
 			return
 		}
-		ctxVal := *contextLimitFlag
-		if ctxVal <= 0 {
-			curTarget, _, _ := getEffectiveTargetURL()
-			ctxVal = fetchServerContextLimit(curTarget)
-		}
-		if ctxVal <= 0 {
-			ctxVal = 65536
-		}
+		ctxVal := getEffectiveContext()
 		effectiveKey := getEffectiveApiKey()
 		effectiveServerUrl := getEffectiveServerUrlRaw()
 		configScript := fmt.Sprintf(`<script>
-window.LLAMA_AGENT_API_BASE = %q;
-window.LLAMA_AGENT_CONFIG = { contextLimit: %d, compactionRatio: 0.8, apiKey: %q };
+window.LLAMA_AGENT_API_BASE = %s;
+window.LLAMA_AGENT_CONFIG = { contextLimit: %d, compactionRatio: 0.8, apiKey: %s };
 (function() {
   var apiBase = window.LLAMA_AGENT_API_BASE;
   var apiPrefixes = ["/v1/", "/tools", "/slots", "/props", "/models", "/api/", "/cors-proxy"];
@@ -1452,8 +1717,8 @@ window.LLAMA_AGENT_CONFIG = { contextLimit: %d, compactionRatio: 0.8, apiKey: %q
     window.EventSource.prototype = OrigEventSource.prototype;
   }
 
-  var sKey = %q;
-  var sUrl = %q;
+  var sKey = %s;
+  var sUrl = %s;
   var lastSyncedUrl = sUrl;
   var uiConfigKey = "LlamaUi.config";
 
@@ -1546,7 +1811,7 @@ window.LLAMA_AGENT_CONFIG = { contextLimit: %d, compactionRatio: 0.8, apiKey: %q
     } catch(err) {}
   };
 })();
-</script></head>`, apiBaseURL, ctxVal, effectiveKey, effectiveKey, effectiveServerUrl)
+</script></head>`, marshalJSString(apiBaseURL), ctxVal, marshalJSString(effectiveKey), marshalJSString(effectiveKey), marshalJSString(effectiveServerUrl))
 		modifiedIndex := strings.Replace(string(indexData), "</head>", configScript, 1)
 
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")

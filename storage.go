@@ -116,6 +116,30 @@ func (ws *WorkspaceStorage) MigrateLegacyIfNeeded() {
 	log.Printf("[Migration] Migration completed successfully! Backed up to %s", bakPath)
 }
 
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	_ = os.Chmod(tmpName, perm)
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
 func (ws *WorkspaceStorage) resolveWorkspaceDir(conv map[string]any) (string, string) {
 	var wsName string
 	var rootPath string
@@ -139,6 +163,14 @@ func (ws *WorkspaceStorage) resolveWorkspaceDir(conv map[string]any) (string, st
 	_ = os.MkdirAll(filepath.Join(wsDir, "conversations"), 0755)
 
 	manifestPath := filepath.Join(wsDir, "workspace.json")
+	if rootPath == "" {
+		if existingBytes, err := os.ReadFile(manifestPath); err == nil {
+			var existing WorkspaceManifest
+			if json.Unmarshal(existingBytes, &existing) == nil && existing.RootPath != "" {
+				rootPath = existing.RootPath
+			}
+		}
+	}
 	manifest := WorkspaceManifest{
 		ID:        wsName,
 		Name:      wsName,
@@ -146,16 +178,33 @@ func (ws *WorkspaceStorage) resolveWorkspaceDir(conv map[string]any) (string, st
 		UpdatedAt: time.Now().UnixMilli(),
 	}
 	if mData, err := json.MarshalIndent(manifest, "", "  "); err == nil {
-		_ = os.WriteFile(manifestPath, mData, 0644)
+		_ = writeFileAtomic(manifestPath, mData, 0644)
 	}
 
 	return wsDir, wsName
 }
 
+func sanitizeConversationID(convID string) (string, error) {
+	id := strings.TrimSpace(convID)
+	if id == "" || id == "." || id == ".." || strings.Contains(id, "..") || strings.ContainsAny(id, `/\`) {
+		return "", fmt.Errorf("invalid conversation id")
+	}
+	for _, r := range id {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.') {
+			return "", fmt.Errorf("invalid conversation id")
+		}
+	}
+	return id, nil
+}
+
 func (ws *WorkspaceStorage) saveConversationLocked(conv map[string]any, messages []map[string]any) error {
-	convID, ok := conv["id"].(string)
-	if !ok || convID == "" {
+	rawID, ok := conv["id"].(string)
+	if !ok || rawID == "" {
 		return fmt.Errorf("conversation missing id")
+	}
+	convID, err := sanitizeConversationID(rawID)
+	if err != nil {
+		return err
 	}
 
 	wsDir, wsName := ws.resolveWorkspaceDir(conv)
@@ -177,10 +226,14 @@ func (ws *WorkspaceStorage) saveConversationLocked(conv map[string]any, messages
 		return err
 	}
 
-	return os.WriteFile(filePath, data, 0644)
+	return writeFileAtomic(filePath, data, 0644)
 }
 
 func (ws *WorkspaceStorage) deleteConversationIfExistsLocked(convID string, exceptDir string) {
+	safeID, err := sanitizeConversationID(convID)
+	if err != nil {
+		return
+	}
 	workspacesDir := filepath.Join(ws.dataDir, "workspaces")
 	entries, err := os.ReadDir(workspacesDir)
 	if err != nil {
@@ -195,7 +248,7 @@ func (ws *WorkspaceStorage) deleteConversationIfExistsLocked(convID string, exce
 		if exceptDir != "" && strings.EqualFold(filepath.Clean(wDir), filepath.Clean(exceptDir)) {
 			continue
 		}
-		candidate := filepath.Join(wDir, "conversations", convID+".json")
+		candidate := filepath.Join(wDir, "conversations", safeID+".json")
 		if _, err := os.Stat(candidate); err == nil {
 			_ = os.Remove(candidate)
 		}
@@ -321,9 +374,7 @@ func (ws *WorkspaceStorage) GetExperiences(wsName string) ([]ExperienceEntry, er
 }
 
 func (ws *WorkspaceStorage) getExperiencesLocked(wsName string) ([]ExperienceEntry, error) {
-	if wsName == "" {
-		wsName = "general"
-	}
+	wsName = sanitizeWorkspaceName(wsName)
 	expPath := filepath.Join(ws.dataDir, "workspaces", wsName, "experience.json")
 	data, err := os.ReadFile(expPath)
 	if err != nil {
@@ -372,7 +423,7 @@ func parseLessonString(line string) *ExperienceEntry {
 						Lesson:     lesson,
 						Evidence:   evidence,
 						Category:   "distilled",
-						Confidence: "high",
+						Confidence: "medium",
 						CreatedAt:  time.Now().UnixMilli(),
 					}
 				}
@@ -389,7 +440,7 @@ func parseLessonString(line string) *ExperienceEntry {
 				Cue:        c,
 				Lesson:     l,
 				Category:   "distilled",
-				Confidence: "high",
+				Confidence: "medium",
 				CreatedAt:  time.Now().UnixMilli(),
 			}
 		}
@@ -400,7 +451,7 @@ func parseLessonString(line string) *ExperienceEntry {
 		Cue:        "General task execution in this workspace",
 		Lesson:     body,
 		Category:   "distilled",
-		Confidence: "high",
+		Confidence: "low",
 		CreatedAt:  time.Now().UnixMilli(),
 	}
 }
@@ -424,9 +475,7 @@ func (ws *WorkspaceStorage) distillLessonsFromMessagesLocked(wsName string, mess
 }
 
 func (ws *WorkspaceStorage) saveExperienceLocked(wsName string, exp ExperienceEntry) error {
-	if wsName == "" {
-		wsName = "general"
-	}
+	wsName = sanitizeWorkspaceName(wsName)
 	wsDir := filepath.Join(ws.dataDir, "workspaces", wsName)
 	_ = os.MkdirAll(wsDir, 0755)
 
@@ -457,7 +506,7 @@ func (ws *WorkspaceStorage) saveExperienceLocked(wsName string, exp ExperienceEn
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(wsDir, "experience.json"), data, 0644)
+	return writeFileAtomic(filepath.Join(wsDir, "experience.json"), data, 0644)
 }
 
 func (ws *WorkspaceStorage) SaveExperience(wsName string, exp ExperienceEntry) error {
@@ -470,15 +519,13 @@ func (ws *WorkspaceStorage) DeleteExperience(wsName string, id string) error {
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
 
-	if wsName == "" {
-		wsName = "general"
-	}
+	wsName = sanitizeWorkspaceName(wsName)
 	exps, err := ws.getExperiencesLocked(wsName)
 	if err != nil {
 		return err
 	}
 
-	var filtered []ExperienceEntry
+	filtered := make([]ExperienceEntry, 0, len(exps))
 	for _, e := range exps {
 		if e.ID != id {
 			filtered = append(filtered, e)
@@ -490,7 +537,7 @@ func (ws *WorkspaceStorage) DeleteExperience(wsName string, id string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(wsDir, "experience.json"), data, 0644)
+	return writeFileAtomic(filepath.Join(wsDir, "experience.json"), data, 0644)
 }
 
 const (
@@ -499,17 +546,60 @@ const (
 	MaxHarnessPromptLessons = 5
 )
 
+var pinnedExperienceIDs = map[string]bool{
+	"default_env_bash":  true,
+	"default_tool_edit": true,
+}
+
+var experienceStopwords = map[string]bool{
+	"the": true, "and": true, "for": true, "with": true, "when": true,
+	"that": true, "this": true, "from": true, "into": true, "your": true,
+	"have": true, "does": true, "what": true, "why": true, "how": true,
+	"can": true, "not": true, "are": true, "but": true, "all": true,
+	"was": true, "were": true, "will": true, "would": true, "could": true,
+	"should": true, "about": true, "there": true, "their": true, "then": true,
+}
+
+func tokenizeForRelevance(s string) map[string]bool {
+	tokens := make(map[string]bool)
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() >= 3 {
+			tok := cur.String()
+			if !experienceStopwords[tok] {
+				tokens[tok] = true
+			}
+		}
+		cur.Reset()
+	}
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' {
+			cur.WriteRune(r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return tokens
+}
+
 func FormatExperiencesForPrompt(exps []ExperienceEntry) string {
+	return FormatExperiencesForPromptWithQuery(exps, "")
+}
+
+func FormatExperiencesForPromptWithQuery(exps []ExperienceEntry, query string) string {
 	if len(exps) == 0 {
 		return ""
 	}
 
-	// Filter & prioritize: High confidence > Medium > Low, then newest first
+	queryTokens := tokenizeForRelevance(query)
+
 	type scoredExp struct {
-		exp   ExperienceEntry
-		score int
+		exp    ExperienceEntry
+		pinned bool
+		score  int
 	}
-	var scored []scoredExp
+	scored := make([]scoredExp, 0, len(exps))
 	for _, e := range exps {
 		s := 10
 		switch strings.ToLower(e.Confidence) {
@@ -520,9 +610,29 @@ func FormatExperiencesForPrompt(exps []ExperienceEntry) string {
 		case "low":
 			s = 10
 		}
-		scored = append(scored, scoredExp{exp: e, score: s})
+		if len(queryTokens) > 0 {
+			entryTokens := tokenizeForRelevance(e.Cue + " " + e.Lesson + " " + e.Category)
+			hits := 0
+			for qt := range queryTokens {
+				if entryTokens[qt] {
+					hits++
+				}
+			}
+			if hits > 4 {
+				hits = 4
+			}
+			s += hits * 15
+		}
+		scored = append(scored, scoredExp{
+			exp:    e,
+			pinned: pinnedExperienceIDs[e.ID],
+			score:  s,
+		})
 	}
 	sort.SliceStable(scored, func(i, j int) bool {
+		if scored[i].pinned != scored[j].pinned {
+			return scored[i].pinned
+		}
 		if scored[i].score != scored[j].score {
 			return scored[i].score > scored[j].score
 		}
@@ -539,14 +649,6 @@ func FormatExperiencesForPrompt(exps []ExperienceEntry) string {
 			break
 		}
 		entryStr := fmt.Sprintf("%d. **When: %s**\n   - **Rule:** %s\n", count+1, item.exp.Cue, item.exp.Lesson)
-		if item.exp.Evidence != "" {
-			ev := item.exp.Evidence
-			if len(ev) > 120 {
-				ev = ev[:117] + "..."
-			}
-			entryStr += fmt.Sprintf("   - *Evidence:* %s\n", ev)
-		}
-
 		if sb.Len()+len(entryStr) > MaxHarnessPromptChars && count > 0 {
 			break
 		}
@@ -559,6 +661,11 @@ func FormatExperiencesForPrompt(exps []ExperienceEntry) string {
 
 
 func (ws *WorkspaceStorage) GetConversation(convID string) (*ConversationFile, error) {
+	safeID, err := sanitizeConversationID(convID)
+	if err != nil {
+		return nil, err
+	}
+	convID = safeID
 	ws.mu.RLock()
 	defer ws.mu.RUnlock()
 
@@ -584,16 +691,18 @@ func (ws *WorkspaceStorage) GetConversation(convID string) (*ConversationFile, e
 }
 
 func (ws *WorkspaceStorage) saveSettingsLocked(settings any) error {
-	// Preserve existing apiKey if incoming settings does not contain a non-empty apiKey
+	// Preserve existing apiKey and serverUrl if incoming settings omits them
 	if existingData, err := os.ReadFile(filepath.Join(ws.dataDir, "settings.json")); err == nil {
 		var existing map[string]any
 		if err := json.Unmarshal(existingData, &existing); err == nil {
 			if exCfg, ok := existing["config"].(map[string]any); ok {
-				if exKey, ok := exCfg["apiKey"].(string); ok && strings.TrimSpace(exKey) != "" {
-					if inMap, ok := settings.(map[string]any); ok {
-						if inCfg, ok := inMap["config"].(map[string]any); ok {
-							if inKey, ok := inCfg["apiKey"].(string); !ok || strings.TrimSpace(inKey) == "" {
-								inCfg["apiKey"] = exKey
+				if inMap, ok := settings.(map[string]any); ok {
+					if inCfg, ok := inMap["config"].(map[string]any); ok {
+						for _, field := range []string{"apiKey", "serverUrl"} {
+							if exVal, ok := exCfg[field].(string); ok && strings.TrimSpace(exVal) != "" {
+								if inVal, ok := inCfg[field].(string); !ok || strings.TrimSpace(inVal) == "" {
+									inCfg[field] = exVal
+								}
 							}
 						}
 					}
@@ -605,7 +714,7 @@ func (ws *WorkspaceStorage) saveSettingsLocked(settings any) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(ws.dataDir, "settings.json"), data, 0644)
+	return writeFileAtomic(filepath.Join(ws.dataDir, "settings.json"), data, 0644)
 }
 
 func (ws *WorkspaceStorage) getSettingsLocked() (any, error) {
@@ -648,7 +757,7 @@ func (ws *WorkspaceStorage) updateSettingConfigField(key, value string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(ws.dataDir, "settings.json"), data, 0644)
+	return writeFileAtomic(filepath.Join(ws.dataDir, "settings.json"), data, 0644)
 }
 
 func (ws *WorkspaceStorage) UpdateApiKey(apiKey string) error {
@@ -670,7 +779,7 @@ func (ws *WorkspaceStorage) saveGroupsLocked(groups any) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(ws.dataDir, "groups.json"), data, 0644)
+	return writeFileAtomic(filepath.Join(ws.dataDir, "groups.json"), data, 0644)
 }
 
 func (ws *WorkspaceStorage) SaveGroups(groups any) error {
@@ -780,12 +889,16 @@ func (ws *WorkspaceStorage) SyncAll(r io.Reader) error {
 
 	// 1. Save settings
 	if payload.Settings != nil {
-		_ = ws.saveSettingsLocked(payload.Settings)
+		if err := ws.saveSettingsLocked(payload.Settings); err != nil {
+			return err
+		}
 	}
 
 	// 2. Save groups
 	if payload.Groups != nil {
-		_ = ws.saveGroupsLocked(payload.Groups)
+		if err := ws.saveGroupsLocked(payload.Groups); err != nil {
+			return err
+		}
 	}
 
 	// 3. Group messages by convId
@@ -798,17 +911,28 @@ func (ws *WorkspaceStorage) SyncAll(r io.Reader) error {
 
 	// 4. Save each conversation (pruning if > 2MB)
 	seenConvIDs := make(map[string]bool)
+	var saveErrs []string
 	for _, conv := range payload.Conversations {
 		convID, _ := conv["id"].(string)
 		if convID == "" {
 			continue
 		}
-		seenConvIDs[convID] = true
+		safeID, err := sanitizeConversationID(convID)
+		if err != nil {
+			saveErrs = append(saveErrs, fmt.Sprintf("%s: %v", convID, err))
+			continue
+		}
+		seenConvIDs[safeID] = true
 		msgs := msgsByConv[convID]
 		if msgs == nil {
 			msgs = []map[string]any{}
 		}
-		_ = ws.saveConversationLocked(conv, msgs)
+		if err := ws.saveConversationLocked(conv, msgs); err != nil {
+			saveErrs = append(saveErrs, fmt.Sprintf("%s: %v", safeID, err))
+		}
+	}
+	if len(saveErrs) > 0 {
+		return fmt.Errorf("sync aborted before deletions; failed to save conversations: %s", strings.Join(saveErrs, "; "))
 	}
 
 	// 5. Delete conversations that were removed from Dexie

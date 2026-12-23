@@ -1,0 +1,85 @@
+name: Build Desktop App (macOS, Windows, Linux)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build Llama Agent.app (arm64)
+        run: |
+          chmod +x build-mac.sh
+          ./build-mac.sh
+
+      - name: Upload macOS ARM64 App Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Llama-Agent-macOS-arm64
+          path: Llama-Agent-macOS-arm64.zip
+
+  build-windows-amd64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build llama-agent.exe (amd64)
+        shell: pwsh
+        run: |
+          $env:GOOS = "windows"
+          $env:GOARCH = "amd64"
+          go build -tags "desktop,production" -ldflags="-s -w -H windowsgui" -o llama-agent.exe .
+          Compress-Archive -Path llama-agent.exe -DestinationPath Llama-Agent-Windows-amd64.zip -Force
+
+      - name: Upload Windows AMD64 App Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Llama-Agent-Windows-amd64
+          path: Llama-Agent-Windows-amd64.zip
+
+  build-linux-amd64:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build llama-agent (amd64)
+        run: |
+          CGO_ENABLED=1 GOOS=linux GOARCH=amd64 \
+            go build -tags "desktop,production,webkit2_41" -ldflags="-s -w" -o llama-agent .
+          tar -czf Llama-Agent-Linux-amd64.tar.gz llama-agent
+
+      - name: Upload Linux AMD64 App Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Llama-Agent-Linux-amd64
+          path: Llama-Agent-Linux-amd64.tar.gz

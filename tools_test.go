@@ -51,8 +51,8 @@ func writeTestObserved(path string, data []byte, perm os.FileMode) error {
 
 func TestGetToolsCatalog(t *testing.T) {
 	catalog := GetToolsCatalog()
-	if len(catalog) != 11 {
-		t.Fatalf("expected 11 tools in catalog, got %d", len(catalog))
+	if len(catalog) != 10 {
+		t.Fatalf("expected 10 tools in catalog, got %d", len(catalog))
 	}
 	expectedTools := map[string]bool{
 		"read_file":          false,
@@ -65,7 +65,6 @@ func TestGetToolsCatalog(t *testing.T) {
 		"get_info":           false,
 		"record_experience":  false,
 		"list_experiences":   false,
-		"todo_write":         false,
 	}
 	for _, tool := range catalog {
 		if fn, ok := tool["definition"].(map[string]interface{})["function"].(map[string]interface{}); ok {
@@ -756,6 +755,33 @@ func TestExperienceLibrary(t *testing.T) {
 	}
 	if strings.Count(cappedBlock, "- **Rule:**") > MaxHarnessPromptLessons {
 		t.Errorf("expected at most %d lessons, got %d", MaxHarnessPromptLessons, strings.Count(cappedBlock, "- **Rule:**"))
+	}
+
+	// Test pinned core rules, keyword relevance matching, evidence omission, and distilled priority
+	relExps := []ExperienceEntry{
+		{ID: "default_env_bash", Cue: "Shell commands on Windows", Lesson: "Use Git Bash POSIX commands", Confidence: "high", CreatedAt: 100},
+		{ID: "default_tool_edit", Cue: "Editing existing files", Lesson: "Use edit_file with small hunks", Confidence: "high", CreatedAt: 100},
+		{ID: "old_sqlite", Cue: "When debugging SQLite locking errors", Lesson: "Set busy_timeout=5000", Evidence: "long evidence text that should be omitted", Confidence: "high", CreatedAt: 200},
+		{ID: "newer_css_1", Cue: "When styling CSS grids", Lesson: "Use gap instead of margin", Confidence: "high", CreatedAt: 900},
+		{ID: "newer_css_2", Cue: "When theming dark mode", Lesson: "Use semantic CSS variables", Confidence: "high", CreatedAt: 910},
+		{ID: "newer_css_3", Cue: "When animating SVGs", Lesson: "Prefer transform over top/left", Confidence: "high", CreatedAt: 920},
+		{ID: "newer_distilled", Cue: "General task execution in this workspace", Lesson: "Generic vague reminder", Confidence: "low", CreatedAt: 999},
+	}
+	relBlock := FormatExperiencesForPromptWithQuery(relExps, "fix sqlite locking timeout")
+	if !strings.Contains(relBlock, "Use Git Bash POSIX commands") || !strings.Contains(relBlock, "Use edit_file with small hunks") {
+		t.Errorf("expected pinned defaults to stay in prompt block, got: %s", relBlock)
+	}
+	if !strings.Contains(relBlock, "Set busy_timeout=5000") {
+		t.Errorf("expected keyword-relevant sqlite lesson to be selected, got: %s", relBlock)
+	}
+	if strings.Contains(relBlock, "Generic vague reminder") {
+		t.Errorf("expected low-confidence generic distilled lesson not to crowd out high-confidence lessons, got: %s", relBlock)
+	}
+	if strings.Contains(relBlock, "*Evidence:*") {
+		t.Errorf("expected evidence line to be omitted from prompt block, got: %s", relBlock)
+	}
+	if parsedPlain := parseLessonString("LESSON: always double check"); parsedPlain == nil || parsedPlain.Confidence != "low" {
+		t.Errorf("expected plain auto-distilled LESSON to get low confidence, got: %+v", parsedPlain)
 	}
 
 	// Test auto-distillation from compaction message during SaveConversation

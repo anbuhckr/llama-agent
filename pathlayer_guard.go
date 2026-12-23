@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -8,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
+	"unicode/utf8"
 )
 
 // GuardAction represents Pathlayer's graded intervention tiers from least to most disruptive.
@@ -520,13 +523,14 @@ func (p *GuardPolicy) Step(state *HysteresisState, signals []GuardSignal, suppre
 }
 
 type guardSession struct {
-	history         []GuardToolEvent
-	hysteresis      HysteresisState
-	cachedFailures  map[string]string
-	blockedTokens   map[string]int
+	history        []GuardToolEvent
+	hysteresis     HysteresisState
+	cachedFailures map[string]string
+	blockedTokens  map[string]int
+	blockedAt      map[string]int64
+	loopBlocked    map[string]bool
 }
 
-// PathlayerGuardManager manages per-session Pathlayer detectors and graded policies.
 type PathlayerGuardManager struct {
 	mu         sync.Mutex
 	sessions   map[string]*guardSession
@@ -534,6 +538,28 @@ type PathlayerGuardManager struct {
 	retry      *RetryDetector
 	noProgress *NoProgressDetector
 	policy     *GuardPolicy
+	enabled    bool
+}
+
+type GuardConfig struct {
+	Enabled            *bool    `json:"enabled"`
+	StopThreshold      *float64 `json:"stopThreshold"`
+	WarnThreshold      *float64 `json:"warnThreshold"`
+	SummarizeThreshold *float64 `json:"summarizeThreshold"`
+	FallbackThreshold  *float64 `json:"fallbackThreshold"`
+	LoopRepeatK        *int     `json:"loopRepeatK"`
+	LoopWindow         *int     `json:"loopWindow"`
+	LoopMinCoverage    *float64 `json:"loopMinCoverage"`
+	RetryThreshold     *int     `json:"retryThreshold"`
+	RetryWindow        *int     `json:"retryWindow"`
+	NoProgressPatience *int     `json:"noProgressPatience"`
+}
+
+func (c GuardConfig) EnabledActive() bool {
+	if c.Enabled == nil {
+		return true
+	}
+	return *c.Enabled
 }
 
 var globalPathlayerGuard = NewPathlayerGuardManager()
@@ -545,7 +571,53 @@ func NewPathlayerGuardManager() *PathlayerGuardManager {
 		retry:      NewDefaultRetryDetector(),
 		noProgress: NewDefaultNoProgressDetector(),
 		policy:     NewDefaultGuardPolicy(),
+		enabled:    true,
 	}
+}
+
+func (m *PathlayerGuardManager) ApplyConfig(cfg GuardConfig) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if cfg.Enabled != nil {
+		m.enabled = *cfg.Enabled
+	}
+	if cfg.LoopRepeatK != nil && *cfg.LoopRepeatK >= 1 {
+		m.loop.K = *cfg.LoopRepeatK
+	}
+	if cfg.LoopWindow != nil && *cfg.LoopWindow >= 1 {
+		m.loop.Window = *cfg.LoopWindow
+	}
+	if cfg.LoopMinCoverage != nil && *cfg.LoopMinCoverage > 0 && *cfg.LoopMinCoverage <= 1 {
+		m.loop.NgramMinCoverage = *cfg.LoopMinCoverage
+	}
+	if cfg.RetryThreshold != nil && *cfg.RetryThreshold >= 2 {
+		m.retry.Threshold = *cfg.RetryThreshold
+	}
+	if cfg.RetryWindow != nil && *cfg.RetryWindow >= 1 {
+		m.retry.Window = *cfg.RetryWindow
+	}
+	if cfg.NoProgressPatience != nil && *cfg.NoProgressPatience >= 2 {
+		m.noProgress.Patience = *cfg.NoProgressPatience
+	}
+	if cfg.StopThreshold != nil && *cfg.StopThreshold > 0 && *cfg.StopThreshold <= 1 {
+		m.policy.StopThreshold = *cfg.StopThreshold
+	}
+	if cfg.WarnThreshold != nil && *cfg.WarnThreshold > 0 && *cfg.WarnThreshold <= 1 {
+		m.policy.TierThresholds[ActionWarn] = *cfg.WarnThreshold
+	}
+	if cfg.SummarizeThreshold != nil && *cfg.SummarizeThreshold > 0 && *cfg.SummarizeThreshold <= 1 {
+		m.policy.TierThresholds[ActionSummarize] = *cfg.SummarizeThreshold
+	}
+	if cfg.FallbackThreshold != nil && *cfg.FallbackThreshold > 0 && *cfg.FallbackThreshold <= 1 {
+		m.policy.TierThresholds[ActionFallback] = *cfg.FallbackThreshold
+	}
+}
+
+func (m *PathlayerGuardManager) Enabled() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.enabled
 }
 
 func (m *PathlayerGuardManager) getOrCreateLocked(sessionKey string) *guardSession {
@@ -557,13 +629,15 @@ func (m *PathlayerGuardManager) getOrCreateLocked(sessionKey string) *guardSessi
 		sess = &guardSession{
 			cachedFailures: make(map[string]string),
 			blockedTokens:  make(map[string]int),
+			blockedAt:      make(map[string]int64),
+			loopBlocked:    make(map[string]bool),
 		}
 		m.sessions[sessionKey] = sess
 	}
 	return sess
 }
 
-// ResetSession clears accumulated loop/retry state (e.g. when a new user prompt starts).
+// ResetSession clears accumulated loop/retry state for one session key.
 func (m *PathlayerGuardManager) ResetSession(sessionKey string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -573,29 +647,60 @@ func (m *PathlayerGuardManager) ResetSession(sessionKey string) {
 	delete(m.sessions, sessionKey)
 }
 
+// ResetAllSessions clears every session's detector state and short-circuit blacklist.
+// Called when a new user prompt starts, so stale loop/retry state and blacklisted
+// calls never leak across tasks (tool sessions are keyed by workspace cwd, not "default").
+func (m *PathlayerGuardManager) ResetAllSessions() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sessions = make(map[string]*guardSession)
+}
+
+// guardBlocklistTTL bounds how long a short-circuit blacklist entry stays in effect.
+// After expiry the call may execute again (the underlying issue may have been fixed by
+// other tool calls in between); a fresh failure re-blocks it with a new timestamp.
+const guardBlocklistTTL = 2 * time.Minute
+
 // CheckShortCircuit returns a cached failure + guard notice if this exact failing call
 // already reached FALLBACK or STOP and should not be re-executed.
 func (m *PathlayerGuardManager) CheckShortCircuit(sessionKey, toolName string, params map[string]any) (string, GuardAction, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if !m.enabled {
+		return "", ActionNone, false
+	}
 	sess := m.getOrCreateLocked(sessionKey)
 	token := canonicalizeToolCall(toolName, params)
 	count := sess.blockedTokens[token]
 	if count == 0 {
 		return "", ActionNone, false
 	}
+	if time.Now().Unix()-sess.blockedAt[token] > int64(guardBlocklistTTL.Seconds()) {
+		delete(sess.blockedTokens, token)
+		delete(sess.blockedAt, token)
+		delete(sess.cachedFailures, token)
+		delete(sess.loopBlocked, token)
+		return "", ActionNone, false
+	}
 	cachedErr := sess.cachedFailures[token]
+	kind := "failing"
+	if sess.loopBlocked[token] {
+		kind = "identical"
+	}
 	if count >= 2 {
-		return fmt.Sprintf("%s\n\n[Pathlayer Guard: STOP] Blocked repeated failing call (%s). Stop retrying this action and summarize what succeeded, what failed, and what needs user input.", cachedErr, truncateForGuard(token, 80)), ActionStop, true
+		return fmt.Sprintf("%s\n\n[Pathlayer Guard: STOP] Blocked repeated %s call (%s). Stop retrying this action and summarize what succeeded, what failed, and what needs user input.", cachedErr, kind, truncateForGuard(token, 80)), ActionStop, true
 	}
 	sess.blockedTokens[token] = count + 1
-	return fmt.Sprintf("%s\n\n[Pathlayer Guard: FALLBACK] Short-circuited repeated failing call (%s) without re-executing. Inspect the error or files and choose a different approach.", cachedErr, truncateForGuard(token, 80)), ActionFallback, true
+	return fmt.Sprintf("%s\n\n[Pathlayer Guard: FALLBACK] Short-circuited repeated %s call (%s) without re-executing. Inspect the error or files and choose a different approach.", cachedErr, kind, truncateForGuard(token, 80)), ActionFallback, true
 }
 
 // ObserveAndDecide records the completed tool call and returns Pathlayer's graded decision.
 func (m *PathlayerGuardManager) ObserveAndDecide(sessionKey, toolName string, params map[string]any, errorText, outputText string) GuardDecision {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if !m.enabled {
+		return GuardDecision{Action: ActionNone}
+	}
 	sess := m.getOrCreateLocked(sessionKey)
 	token := canonicalizeToolCall(toolName, params)
 
@@ -618,29 +723,63 @@ func (m *PathlayerGuardManager) ObserveAndDecide(sessionKey, toolName string, pa
 	}
 
 	decision := m.policy.Step(&sess.hysteresis, signals, isProgress)
+	if isProgress {
+		for tok := range sess.loopBlocked {
+			delete(sess.cachedFailures, tok)
+			delete(sess.blockedTokens, tok)
+			delete(sess.blockedAt, tok)
+		}
+		sess.loopBlocked = make(map[string]bool)
+	}
 	if ev.ErrorText != "" && (decision.Action == ActionFallback || decision.Action == ActionStop) {
 		sess.cachedFailures[token] = ev.ErrorText
 		sess.blockedTokens[token] = 1
-	} else if ev.ErrorText == "" {
+		sess.blockedAt[token] = time.Now().Unix()
+		delete(sess.loopBlocked, token)
+	} else if ev.ErrorText == "" && decision.Dominant == "loop" && (decision.Action == ActionFallback || decision.Action == ActionStop) {
+		sess.cachedFailures[token] = fmt.Sprintf("Repeated identical call (%s) already returned the same content.", truncateForGuard(token, 80))
+		sess.blockedTokens[token] = 1
+		sess.blockedAt[token] = time.Now().Unix()
+		sess.loopBlocked[token] = true
+	} else if ev.ErrorText == "" && !sess.loopBlocked[token] {
 		delete(sess.cachedFailures, token)
 		delete(sess.blockedTokens, token)
+		delete(sess.blockedAt, token)
 	}
 	return decision
 }
+
+var (
+	goTestPassLineRe = regexp.MustCompile(`(?m)^(PASS|---\s*PASS:|ok\s+\S+)`)
+)
 
 func classifyToolProgress(toolName, errorText, outputText string) bool {
 	if errorText != "" {
 		return false
 	}
 	switch toolName {
-	case "edit_file", "write_file", "todo_write":
+	case "edit_file", "write_file":
 		return true
 	case "exec_shell_command":
-		if strings.Contains(outputText, "PASS") || strings.Contains(outputText, "ok ") {
+		if goTestPassLineRe.MatchString(outputText) {
 			return true
 		}
 	}
 	return false
+}
+
+func extractToolErrorFromResponse(toolName string, respBody []byte, rawText string) string {
+	trimmedJSON := bytes.TrimSpace(respBody)
+	if len(trimmedJSON) > 0 && trimmedJSON[0] == '{' {
+		var parsed map[string]any
+		if err := json.Unmarshal(trimmedJSON, &parsed); err == nil {
+			if errVal, ok := parsed["error"].(string); ok && strings.TrimSpace(errVal) != "" {
+				return strings.TrimSpace(errVal)
+			}
+			return extractToolErrorFromOutput(toolName, rawText)
+		}
+	}
+	return extractToolErrorFromOutput(toolName, rawText)
 }
 
 func extractToolErrorFromOutput(toolName, outputText string) string {
@@ -657,21 +796,23 @@ func extractToolErrorFromOutput(toolName, outputText string) string {
 			}
 		}
 	}
-	// Check shell [exit code: N] where N != 0
-	if idx := strings.LastIndex(trimmed, "[exit code:"); idx >= 0 {
-		rest := trimmed[idx:]
-		if !strings.HasPrefix(rest, "[exit code: 0]") {
-			lines := strings.Split(trimmed, "\n")
-			for _, l := range lines {
-				lTrim := strings.TrimSpace(l)
-				if strings.Contains(lTrim, "FAIL") || strings.Contains(lTrim, "error:") || strings.Contains(lTrim, "Error:") || strings.Contains(lTrim, "panic:") {
-					return lTrim
+	// Check shell [exit code: N] where N != 0 (only for exec_shell_command, near end of output)
+	if toolName == "exec_shell_command" {
+		if idx := strings.LastIndex(trimmed, "[exit code:"); idx >= 0 {
+			rest := trimmed[idx:]
+			if !strings.HasPrefix(rest, "[exit code: 0]") && len(rest) <= 256 {
+				lines := strings.Split(trimmed, "\n")
+				for _, l := range lines {
+					lTrim := strings.TrimSpace(l)
+					if strings.Contains(lTrim, "FAIL") || strings.Contains(lTrim, "error:") || strings.Contains(lTrim, "Error:") || strings.Contains(lTrim, "panic:") {
+						return lTrim
+					}
 				}
+				return strings.TrimSpace(lines[0])
 			}
-			return strings.TrimSpace(lines[0])
 		}
 	}
-	if toolName == "edit_file" && strings.Contains(trimmed, "not found") {
+	if toolName == "edit_file" && !strings.HasPrefix(trimmed, "Successfully") && !strings.HasPrefix(trimmed, "Edited") && strings.Contains(trimmed, "not found") {
 		return trimmed
 	}
 	return ""
@@ -698,5 +839,9 @@ func truncateForGuard(s string, max int) string {
 	if len(s) <= max {
 		return s
 	}
-	return s[:max] + "..."
+	end := max
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end] + "..."
 }

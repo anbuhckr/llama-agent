@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 var (
@@ -107,9 +108,30 @@ func resolvePath(pathParam string, cwd string) string {
 	return filepath.Clean(cleanPath)
 }
 
+func resolveSymlinksBestEffort(p string) string {
+	cleaned := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		return filepath.Clean(resolved)
+	}
+	cur := cleaned
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return cleaned
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{resolved}, tail...)
+			return filepath.Clean(filepath.Join(parts...))
+		}
+	}
+}
+
 func isInsideDir(child string, parent string) bool {
-	c := filepath.Clean(child)
-	p := filepath.Clean(parent)
+	c := resolveSymlinksBestEffort(child)
+	p := resolveSymlinksBestEffort(parent)
 
 	if runtime.GOOS == "windows" {
 		c = strings.ToLower(c)
@@ -411,7 +433,16 @@ func mapInsertLineToOffset(content string, lineNum int) int {
 }
 
 func alignIndentation(newText, fileContent string) string {
-	if strings.Contains(fileContent, "\t") && !strings.Contains(newText, "\t") && strings.Contains(newText, "    ") {
+	tabLines := 0
+	spaceLines := 0
+	for _, line := range strings.Split(fileContent, "\n") {
+		if strings.HasPrefix(line, "\t") {
+			tabLines++
+		} else if strings.HasPrefix(line, "    ") {
+			spaceLines++
+		}
+	}
+	if tabLines > spaceLines && !strings.Contains(newText, "\t") && strings.Contains(newText, "    ") {
 		lines := strings.Split(newText, "\n")
 		for i, line := range lines {
 			indentLen := 0
@@ -445,7 +476,11 @@ func validateFileSyntax(path string, content string) error {
 	case ".py":
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, "python", "-c", "import ast, sys; ast.parse(sys.stdin.read())")
+		pyBin := "python3"
+		if _, err := exec.LookPath(pyBin); err != nil {
+			pyBin = "python"
+		}
+		cmd := exec.CommandContext(ctx, pyBin, "-c", "import ast, sys; ast.parse(sys.stdin.read())")
 		hideConsoleWindow(cmd)
 		cmd.Stdin = strings.NewReader(content)
 		var stderr bytes.Buffer
@@ -997,14 +1032,15 @@ func GetToolsCatalog() []map[string]interface{} {
 				"type": "function",
 				"function": map[string]interface{}{
 					"name":        "exec_shell_command",
-					"description": "Execute a shell command on the host machine (Git Bash on Windows; use forward slashes /). Use this ONLY to run repo builds, tests, or git commands—NOT for searching files (use grep_search/file_glob_search), reading files (use read_file), or writing /tmp/ scratch scripts (run existing test suites like go test, pytest, or npm test directly).",
+					"description": "Run a bash command in the workspace (Git Bash on Windows; use forward slashes /). Returns combined stdout+stderr and exit code. Great for builds, tests, git, and compound inspection commands.",
 					"parameters": map[string]interface{}{
 						"type": "object",
 						"properties": map[string]interface{}{
-							"command": map[string]string{"type": "string", "description": "Shell command to execute. Use standard bash syntax and forward slashes (/) for paths."},
-							"timeout": map[string]string{"type": "integer", "description": "Timeout in seconds (default 60)"},
+							"description": map[string]string{"type": "string", "description": "Required: a clear, concise 5-10 word description of what this command does in plain words and in the user's language (no raw flags or internal reasoning)."},
+							"command":     map[string]string{"type": "string", "description": "Shell command to execute. Use standard bash syntax and forward slashes (/) for paths."},
+							"timeout":     map[string]string{"type": "integer", "description": "Timeout in seconds (default 60)"},
 						},
-						"required": []string{"command"},
+						"required": []string{"command", "description"},
 					},
 				},
 			},
@@ -1086,42 +1122,6 @@ func GetToolsCatalog() []map[string]interface{} {
 								"description": "Optional category filter (environment, tool, codebase, workflow)",
 							},
 						},
-					},
-				},
-			},
-		},
-		{
-			"display_name": "Todo list",
-			"tool":         "todo_write",
-			"type":         "server",
-			"permissions":  map[string]bool{"write": false},
-			"uses_cwd":     false,
-			"definition": map[string]interface{}{
-				"type": "function",
-				"function": map[string]interface{}{
-					"name":        "todo_write",
-					"description": "Record and update a task checklist to plan multi-step work and track progress. Add one todo per concrete step before starting, keep at most one todo 'in_progress' at a time, and mark each todo 'completed' as soon as it is done.",
-					"parameters": map[string]interface{}{
-						"type": "object",
-						"properties": map[string]interface{}{
-							"todos": map[string]interface{}{
-								"type":        "array",
-								"description": "Ordered list of todo items.",
-								"items": map[string]interface{}{
-									"type": "object",
-									"properties": map[string]interface{}{
-										"content": map[string]string{"type": "string", "description": "Short actionable task description"},
-										"status": map[string]interface{}{
-											"type":        "string",
-											"enum":        []string{"pending", "in_progress", "completed"},
-											"description": "Task status",
-										},
-									},
-									"required": []string{"content", "status"},
-								},
-							},
-						},
-						"required": []string{"todos"},
 					},
 				},
 			},
@@ -1343,6 +1343,7 @@ func ExecuteTool(w http.ResponseWriter, r *http.Request, toolName string, params
 			writeToolError(w, fmt.Sprintf("Failed to create parent directories: %v", err))
 			return
 		}
+
 		if err := os.WriteFile(targetPath, []byte(content), 0644); err != nil {
 			writeToolError(w, fmt.Sprintf("Failed to restore file: %v", err))
 			return
@@ -1352,6 +1353,7 @@ func ExecuteTool(w http.ResponseWriter, r *http.Request, toolName string, params
 
 	case "write_file":
 		pathParam, _ := params["path"].(string)
+		pathParam = strings.TrimSpace(pathParam)
 		content, _ := params["content"].(string)
 		if pathParam == "" {
 			writeToolError(w, "path parameter is required")
@@ -1378,6 +1380,8 @@ func ExecuteTool(w http.ResponseWriter, r *http.Request, toolName string, params
 			}
 		}
 
+		content = stripCodeComments(targetPath, content)
+
 		if err := os.WriteFile(targetPath, []byte(content), 0644); err != nil {
 			writeToolError(w, fmt.Sprintf("Failed to write file: %v", err))
 			return
@@ -1387,6 +1391,7 @@ func ExecuteTool(w http.ResponseWriter, r *http.Request, toolName string, params
 
 	case "edit_file":
 		pathParam, _ := params["path"].(string)
+		pathParam = strings.TrimSpace(pathParam)
 		if pathParam == "" {
 			writeToolError(w, "path parameter is required")
 			return
@@ -1489,6 +1494,12 @@ func ExecuteTool(w http.ResponseWriter, r *http.Request, toolName string, params
 		if len(edits) == 0 {
 			writeToolError(w, "No valid edits provided")
 			return
+		}
+
+		for idx := range edits {
+			if edits[idx].newText != "" {
+				edits[idx].newText = stripCodeComments(targetPath, edits[idx].newText)
+			}
 		}
 
 		// Harness Guardrail: Reject excessively large edit chunks early to prevent wasted generation time and errors
@@ -1751,7 +1762,7 @@ func ExecuteTool(w http.ResponseWriter, r *http.Request, toolName string, params
 					Path: slashRel,
 					Type: "file",
 				})
-				if len(results) >= limit {
+				if limit > 0 && len(results) >= limit {
 					return filepath.SkipAll
 				}
 			}
@@ -1778,6 +1789,10 @@ func ExecuteTool(w http.ResponseWriter, r *http.Request, toolName string, params
 		exclude, _ := params["exclude"].(string)
 		literal, _ := params["literal"].(bool)
 		ignoreCase, _ := params["ignore_case"].(bool)
+		returnLineNumbers := true
+		if v, ok := params["return_line_numbers"].(bool); ok {
+			returnLineNumbers = v
+		}
 
 		if pattern == "" {
 			writeToolError(w, "pattern is required")
@@ -1833,6 +1848,7 @@ func ExecuteTool(w http.ResponseWriter, r *http.Request, toolName string, params
 			defer f.Close()
 
 			scanner := bufio.NewScanner(f)
+			scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 			const maxGrepLineChars = 2000
 			ln := 0
 			for scanner.Scan() {
@@ -1842,9 +1858,17 @@ func ExecuteTool(w http.ResponseWriter, r *http.Request, toolName string, params
 					total++
 					if len(matches) < maxMatches {
 						if len(line) > maxGrepLineChars {
-							line = line[:maxGrepLineChars] + "... [truncated]"
+							end := maxGrepLineChars
+							for end > 0 && !utf8.RuneStart(line[end]) {
+								end--
+							}
+							line = line[:end] + "... [truncated]"
 						}
-						matches = append(matches, fmt.Sprintf("%s:%d: %s", filepath.ToSlash(relPath), ln, line))
+						if returnLineNumbers {
+							matches = append(matches, fmt.Sprintf("%s:%d: %s", filepath.ToSlash(relPath), ln, line))
+						} else {
+							matches = append(matches, fmt.Sprintf("%s: %s", filepath.ToSlash(relPath), line))
+						}
 					} else {
 						truncated = true
 					}
@@ -2072,50 +2096,6 @@ func ExecuteTool(w http.ResponseWriter, r *http.Request, toolName string, params
 		})
 		return
 
-	case "todo_write":
-		rawTodos, ok := params["todos"].([]interface{})
-		if !ok {
-			writeToolError(w, "todos array parameter is required")
-			return
-		}
-		var sb strings.Builder
-		seen := map[string]bool{}
-		inProgress := 0
-		for idx, item := range rawTodos {
-			m, ok := item.(map[string]interface{})
-			if !ok {
-				writeToolError(w, fmt.Sprintf("todos[%d] must be an object", idx))
-				return
-			}
-			content, _ := m["content"].(string)
-			content = strings.TrimSpace(content)
-			if content == "" {
-				writeToolError(w, fmt.Sprintf("todos[%d].content must be a non-empty string", idx))
-				return
-			}
-			if seen[content] {
-				writeToolError(w, fmt.Sprintf("todos[%d].content duplicates %q", idx, content))
-				return
-			}
-			seen[content] = true
-			status, _ := m["status"].(string)
-			switch status {
-			case "pending", "completed":
-			case "in_progress":
-				inProgress++
-			default:
-				writeToolError(w, fmt.Sprintf("todos[%d].status must be pending, in_progress, or completed", idx))
-				return
-			}
-			sb.WriteString(fmt.Sprintf("- [%s] %s\n", status, content))
-		}
-		if inProgress > 1 {
-			writeToolError(w, fmt.Sprintf("at most one todo may be in_progress at a time (got %d)", inProgress))
-			return
-		}
-		writeToolPlainText(w, fmt.Sprintf("Updated todo list (%d items):\n%s", len(rawTodos), strings.TrimRight(sb.String(), "\n")))
-		return
-
 	default:
 		writeToolError(w, fmt.Sprintf("Unknown tool: %s", toolName))
 	}
@@ -2124,7 +2104,9 @@ func ExecuteTool(w http.ResponseWriter, r *http.Request, toolName string, params
 func sendSSEEvent(w http.ResponseWriter, flusher http.Flusher, data interface{}) {
 	b, _ := json.Marshal(data)
 	_, _ = fmt.Fprintf(w, "data: %s\n\n", string(b))
-	flusher.Flush()
+	if flusher != nil {
+		flusher.Flush()
+	}
 }
 
 var redundantCdPrefixRe = regexp.MustCompile(`(?s)^\s*cd\s+(?:"([^"]+)"|'([^']+)'|(\S+))\s*(?:&&|;)\s*(.+)$`)
