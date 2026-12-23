@@ -33,6 +33,11 @@ import (
 //go:embed all:dist
 var embeddedDist embed.FS
 
+var (
+	frozenHarnessMu sync.Mutex
+	frozenHarnessByConv = map[string]string{}
+)
+
 func isAllowedLocalOrigin(origin string) bool {
 	if origin == "" {
 		return true
@@ -1113,7 +1118,9 @@ func main() {
 							}
 						}
 
-						// Skip injecting coding/harness policies into auxiliary requests (compaction, title generation)
+						// Only skip coding/harness injection on title generation.
+						// Compaction appends its instruction to the live conversation prefix
+						// so token 0..N MUST stay byte-for-byte identical for prefix caching.
 						isAuxiliaryReq := false
 						for _, m := range msgs {
 							if msgMap, isMap := m.(map[string]interface{}); isMap {
@@ -1122,11 +1129,7 @@ func main() {
 									continue
 								}
 								s, _ := msgMap["content"].(string)
-								if strings.Contains(s, "context summarization assistant") ||
-									strings.Contains(s, "Summarize this conversation so it can seamlessly continue") ||
-									strings.Contains(s, "You are compressing conversation history") ||
-									strings.Contains(s, "Harness^2 structured state") ||
-									strings.Contains(s, "generate a short, concise title") {
+								if strings.Contains(s, "generate a short, concise title") {
 									isAuxiliaryReq = true
 									break
 								}
@@ -1161,8 +1164,21 @@ func main() {
 
 							cwd := r.Header.Get("x-tool-cwd")
 							wsName := wsStorage.ResolveWorkspaceNameForCwd(cwd)
-							exps, _ := wsStorage.GetExperiences(wsName)
-							harnessText := FormatExperiencesForPromptWithQuery(exps, firstUserQuery)
+							convCacheKey := r.Header.Get("x-conversation-id")
+							if convCacheKey == "" {
+								convCacheKey = wsName + ":" + firstUserQuery
+							}
+							frozenHarnessMu.Lock()
+							harnessText, hasFrozen := frozenHarnessByConv[convCacheKey]
+							if !hasFrozen {
+								exps, _ := wsStorage.GetExperiences(wsName)
+								harnessText = FormatExperiencesForPromptWithQuery(exps, firstUserQuery)
+								frozenHarnessByConv[convCacheKey] = harnessText
+								if len(frozenHarnessByConv) > 256 {
+									frozenHarnessByConv = map[string]string{convCacheKey: harnessText}
+								}
+							}
+							frozenHarnessMu.Unlock()
 
 							const defaultCodingSystemPrompt = "You are a coding agent operating in a local workspace. Your goal is to complete the user's task accurately, directly, and with minimal wasted steps.\n\nExecution discipline:\n- Keep internal reasoning brief and focused on the immediate next action.\n- Batch independent read/search/edit tool calls in the same turn or combine shell commands instead of one-by-one probes.\n- Make minimal, targeted edits to only the files required, verify once with the existing build or test command, and conclude immediately."
 							const progressUpdatesPolicy = "\n\n## Progress updates\nBefore your first tool call, state in one sentence what you are about to do. While working, give short updates at key moments: when you find something, change direction, or hit a blocker. Brief is good; silent is not. One sentence per update is almost always enough. Use the user's language.\nShare useful findings, decisions, and next steps, not your internal deliberation. Group related operations into one update rather than narrating each tool call. Do not invent progress or repeat an update when nothing has changed.\nBefore a lengthy operation, briefly say what you are doing and why. If work remains, include your update with the next tool call in the same response: a reply without a tool call ends your turn. Finish with the result, not a promise to keep working."
