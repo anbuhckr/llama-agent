@@ -58,3 +58,9 @@ go test ./...
 ## Local Data
 
 Runtime data (settings, API keys, conversations, workspace manifests, and `experience.json`) is stored locally under `data/` and is excluded from git via `.gitignore`.
+
+## License & Attribution
+
+Released under the [MIT License](LICENSE).
+
+Portions of the WebUI and server contract are derived from [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) (`Copyright (c) 2023-2026 The ggml authors`, MIT License). Desktop shell powered by [Wails](https://wails.io) (MIT License).
