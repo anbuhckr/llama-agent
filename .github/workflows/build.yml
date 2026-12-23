@@ -3,8 +3,6 @@ name: Build Desktop App (macOS, Windows, Linux)
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
     tags:
       - "v*"
 

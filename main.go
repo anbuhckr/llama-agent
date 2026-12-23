@@ -34,9 +34,32 @@ import (
 var embeddedDist embed.FS
 
 var (
-	frozenHarnessMu sync.Mutex
-	frozenHarnessByConv = map[string]string{}
+	frozenHarnessMu     sync.Mutex
+	frozenHarnessByConv map[string]string
 )
+
+func loadFrozenHarnessLocked(dataDir string) {
+	if frozenHarnessByConv != nil {
+		return
+	}
+	frozenHarnessByConv = make(map[string]string)
+	data, err := os.ReadFile(filepath.Join(dataDir, "frozen_harness.json"))
+	if err != nil {
+		return
+	}
+	var parsed map[string]string
+	if err := json.Unmarshal(data, &parsed); err == nil && parsed != nil {
+		frozenHarnessByConv = parsed
+	}
+}
+
+func saveFrozenHarnessLocked(dataDir string) {
+	data, err := json.Marshal(frozenHarnessByConv)
+	if err != nil {
+		return
+	}
+	_ = writeFileAtomic(filepath.Join(dataDir, "frozen_harness.json"), data, 0644)
+}
 
 func isAllowedLocalOrigin(origin string) bool {
 	if origin == "" {
@@ -1169,6 +1192,7 @@ func main() {
 								convCacheKey = wsName + ":" + firstUserQuery
 							}
 							frozenHarnessMu.Lock()
+							loadFrozenHarnessLocked(wsStorage.dataDir)
 							harnessText, hasFrozen := frozenHarnessByConv[convCacheKey]
 							if !hasFrozen {
 								exps, _ := wsStorage.GetExperiences(wsName)
@@ -1177,6 +1201,7 @@ func main() {
 								if len(frozenHarnessByConv) > 256 {
 									frozenHarnessByConv = map[string]string{convCacheKey: harnessText}
 								}
+								saveFrozenHarnessLocked(wsStorage.dataDir)
 							}
 							frozenHarnessMu.Unlock()
 
